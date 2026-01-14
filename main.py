@@ -1,17 +1,16 @@
-from __future__ import annotations
-from uuid import uuid4
 from dataclasses import dataclass, field
+from uuid import uuid4
 from enum import Enum
-from typing import Dict, Generic, TypeVar, List, Optional
 from abc import ABC, abstractmethod
+from typing import TypeVar, Generic
 
-# ======================================================
-# Domain Models
-# ======================================================
 
-class InstrumentType(Enum):
+# ===================== DOMAIN =====================
+
+class PaymentSourceType(Enum):
     BANK = "BANK"
     CARD = "CARD"
+
 
 class TxnStatus(Enum):
     PENDING = "PENDING"
@@ -19,40 +18,47 @@ class TxnStatus(Enum):
     FAILED = "FAILED"
     REFUNDED = "REFUNDED"
 
+
 @dataclass
 class User:
     name: str
     email: str
-    contact: str
+    contact_no: str
     id: str = field(default_factory=lambda: str(uuid4()))
 
+
 @dataclass
-class Instrument:
+class PaymentSource:
     user_id: str
-    type: InstrumentType
+    type: PaymentSourceType
     is_default: bool = False
     id: str = field(default_factory=lambda: str(uuid4()))
 
+
 @dataclass
-class BankInstrument(Instrument):
+class BankPaymentSource(PaymentSource):
     account_no: str = ""
     ifsc: str = ""
 
+
 @dataclass
-class CardInstrument(Instrument):
+class CardPaymentSource(PaymentSource):
     card_no: str = ""
     cvv: str = ""
+    expiry: str = ""
+
 
 @dataclass
 class Transaction:
     amount: float
     sender_id: str
     receiver_id: str
-    debit_instrument_id: str
-    credit_instrument_id: str
+    debit_payment_source_id: str
+    credit_payment_source_id: str
     idempotency_key: str
     status: TxnStatus = TxnStatus.PENDING
     id: str = field(default_factory=lambda: str(uuid4()))
+
 
 @dataclass
 class LedgerEntry:
@@ -61,266 +67,255 @@ class LedgerEntry:
     amount: float
     is_credit: bool
 
-# ======================================================
-# Repositories
-# ======================================================
+
+# ===================== REPOSITORIES =====================
 
 T = TypeVar("T")
 
+
 class BaseRepository(Generic[T]):
     def __init__(self):
-        self._data: Dict[str, T] = {}
+        self._data: dict[str, T] = {}
 
-    def save(self, obj: T) -> None:
+    def save(self, obj: T):
         self._data[obj.id] = obj
 
     def get(self, id: str) -> T:
         return self._data[id]
 
+    def all(self):
+        return list(self._data.values())
+
+
 class UserRepository(BaseRepository[User]):
-    def find(self, value: str) -> User:
-        for u in self._data.values():
-            if u.email == value or u.contact == value:
+    def find(self, value: str):
+        for u in self.all():
+            if u.email == value or u.contact_no == value:
                 return u
         raise ValueError("User not found")
 
-class BankInstrumentRepository(BaseRepository[BankInstrument]):
-    def user_instruments(self, user_id: str) -> List[BankInstrument]:
-        return [i for i in self._data.values() if i.user_id == user_id]
 
-class CardInstrumentRepository(BaseRepository[CardInstrument]):
-    def user_instruments(self, user_id: str) -> List[CardInstrument]:
-        return [i for i in self._data.values() if i.user_id == user_id]
+class PaymentSourceRepository(BaseRepository[PaymentSource]):
+    def find_by_user(self, user_id):
+        return [p for p in self.all() if p.user_id == user_id]
+
+    def find_default(self, user_id):
+        for p in self.find_by_user(user_id):
+            if p.is_default:
+                return p
+        return None
+
 
 class TransactionRepository(BaseRepository[Transaction]):
     def __init__(self):
         super().__init__()
-        self._idem_index: Dict[str, Transaction] = {}
+        self._idem = {}
 
-    def save(self, txn: Transaction) -> None:
+    def save(self, txn):
         super().save(txn)
-        self._idem_index[txn.idempotency_key] = txn
+        self._idem[txn.idempotency_key] = txn
 
-    def find_by_idempotency(self, key: str) -> Optional[Transaction]:
-        return self._idem_index.get(key)
+    def find_by_idempotency_key(self, key):
+        return self._idem[key]
 
-# ======================================================
-# Services
-# ======================================================
 
+class LedgerRepository(BaseRepository[LedgerEntry]):
+    pass
+
+
+# ===================== PROCESSORS =====================
+
+class PaymentProcessor(ABC):
+    @abstractmethod
+    def charge(self, txn): pass
+
+    @abstractmethod
+    def payout(self, user_id, amount): pass
+
+
+class CardProcessor(PaymentProcessor):
+    def charge(self, txn):
+        print("Charging card...")
+
+    def payout(self, user_id, amount):
+        print("Payout to card...")
+
+
+class BankProcessor(PaymentProcessor):
+    def charge(self, txn):
+        print("Debiting bank...")
+
+    def payout(self, user_id, amount):
+        print("Payout to bank...")
+
+
+class ProcessorFactory:
+    def __init__(self, ps_repo):
+        self.ps_repo = ps_repo
+
+    def get_processor(self, ps_id):
+        ps = self.ps_repo.get(ps_id)
+        return CardProcessor() if ps.type == PaymentSourceType.CARD else BankProcessor()
+
+
+# ===================== SERVICES =====================
+
+class LedgerService:
+    def __init__(self, repo):
+        self.repo = repo
+
+    def record(self, txn):
+        self.repo.save(LedgerEntry(txn.sender_id, txn.id, txn.amount, False))
+        self.repo.save(LedgerEntry(txn.receiver_id, txn.id, txn.amount, True))
+
+
+class TransactionService:
+    def __init__(self, txn_repo, ps_repo, user_repo, ledger, factory):
+        self.txn_repo = txn_repo
+        self.ps_repo = ps_repo
+        self.user_repo = user_repo
+        self.ledger = ledger
+        self.factory = factory
+
+    def pay(self, sender_id, receiver_lookup, amount, debit_id, debit_type, key):
+        try:
+            return self.txn_repo.find_by_idempotency_key(key)
+        except:
+            pass
+
+        receiver = self.user_repo.find(receiver_lookup)
+        debit_ps = self.ps_repo.get(debit_id)
+
+        if debit_ps.user_id != sender_id or debit_ps.type != debit_type:
+            raise ValueError("Invalid debit source")
+
+        credit_ps = self.ps_repo.find_default(receiver.id)
+        if not credit_ps:
+            raise ValueError("Receiver has no default payment source")
+
+        txn = Transaction(amount, sender_id, receiver.id,
+                          debit_ps.id, credit_ps.id, key)
+
+        self.txn_repo.save(txn)
+
+        try:
+            self.factory.get_processor(debit_ps.id).charge(txn)
+            self.ledger.record(txn)
+            txn.status = TxnStatus.SUCCESS
+        except:
+            txn.status = TxnStatus.FAILED
+            raise
+
+        return txn
+
+
+class RefundService:
+    def __init__(self, txn_repo, ledger):
+        self.txn_repo = txn_repo
+        self.ledger = ledger
+
+    def refund(self, txn_id):
+        txn = self.txn_repo.get(txn_id)
+        if txn.status != TxnStatus.SUCCESS:
+            raise ValueError("Not refundable")
+
+        refund = Transaction(txn.amount, txn.receiver_id, txn.sender_id,
+                             txn.credit_payment_source_id,
+                             txn.debit_payment_source_id,
+                             f"refund:{txn.id}")
+
+        self.txn_repo.save(refund)
+        self.ledger.record(refund)
+
+        txn.status = TxnStatus.REFUNDED
+        refund.status = TxnStatus.SUCCESS
+        return refund
+
+
+class PayoutService:
+    def __init__(self, ledger_repo, ps_repo, factory):
+        self.ledger_repo = ledger_repo
+        self.ps_repo = ps_repo
+        self.factory = factory
+
+    def balance(self, user_id):
+        bal = 0
+        for e in self.ledger_repo.all():
+            if e.user_id == user_id:
+                bal += e.amount if e.is_credit else -e.amount
+        return bal
+
+    def payout(self, user_id, amount, credit_ps_id):
+        if self.balance(user_id) < amount:
+            raise ValueError("Insufficient balance")
+
+        self.factory.get_processor(credit_ps_id).payout(user_id, amount)
+        self.ledger_repo.save(LedgerEntry(user_id, str(uuid4()), amount, False))
 class UserService:
     def __init__(self, repo: UserRepository):
         self.repo = repo
 
-    def create(self, name: str, email: str, contact: str) -> User:
-        user = User(name, email, contact)
+    def create_user(self, name, email, contact_no):
+        user = User(name, email, contact_no)
         self.repo.save(user)
         return user
 
-TInstrument = TypeVar("TInstrument", bound=Instrument)
+    def find(self, value):
+        return self.repo.find(value)
 
-class BaseInstrumentService(Generic[TInstrument]):
-    def __init__(self, repo: BaseRepository[TInstrument]):
-        self.repo: BaseRepository[TInstrument] = repo
-
-    def _clear_default(self, user_id: str) -> None:
-        for i in self.repo.user_instruments(user_id):
-            i.is_default = False
-
-    def get_default(self, user_id: str) -> TInstrument:
-        for i in self.repo.user_instruments(user_id):
-            if i.is_default:
-                return i
-        raise ValueError("No default instrument")
-
-class BankService(BaseInstrumentService[BankInstrument]):
-    def __init__(self, repo: BankInstrumentRepository):
-        super().__init__(repo)
-
-    def add(self, user_id: str, acc: str, ifsc: str, default: bool = False) -> BankInstrument:
-        if default:
-            self._clear_default(user_id)
-        b = BankInstrument(user_id, InstrumentType.BANK, default, acc, ifsc)
-        self.repo.save(b)
-        return b
-
-class CardService(BaseInstrumentService[CardInstrument]):
-    def __init__(self, repo: CardInstrumentRepository):
-        super().__init__(repo)
-
-    def add(self, user_id: str, card: str, cvv: str, default: bool = False) -> CardInstrument:
-        if default:
-            self._clear_default(user_id)
-        c = CardInstrument(user_id, InstrumentType.CARD, default, card, cvv)
-        self.repo.save(c)
-        return c
-
-# ======================================================
-# Factories & Strategy
-# ======================================================
-
-class InstrumentFactory:
-    def __init__(self, bank: BankService, card: CardService):
-        self._map: Dict[InstrumentType, BaseInstrumentService] = {
-            InstrumentType.BANK: bank,
-            InstrumentType.CARD: card
-        }
-
-    def get(self, inst_id: str, inst_type: InstrumentType) -> Instrument:
-        return self._map[inst_type].repo.get(inst_id)
-
-    def default_for_user(self, user_id: str) -> Instrument:
-        try:
-            return self._map[InstrumentType.BANK].get_default(user_id)
-        except:
-            return self._map[InstrumentType.CARD].get_default(user_id)
-
-class PaymentProcessor(ABC):
-    @abstractmethod
-    def process(self, txn: Transaction) -> None:
-        pass
-
-class BankProcessor(PaymentProcessor):
-    def process(self, txn: Transaction) -> None:
-        print("Processing Bank Payment")
-
-class CardProcessor(PaymentProcessor):
-    def process(self, txn: Transaction) -> None:
-        print("Processing Card Payment")
-
-class PaymentProcessorFactory:
-    def __init__(self):
-        self._map: Dict[InstrumentType, PaymentProcessor] = {
-            InstrumentType.BANK: BankProcessor(),
-            InstrumentType.CARD: CardProcessor()
-        }
-
-    def get(self, inst_type: InstrumentType) -> PaymentProcessor:
-        return self._map[inst_type]
-
-# ======================================================
-# Ledger, Transactions, Refunds
-# ======================================================
-
-class LedgerService:
-    def __init__(self):
-        self.entries: List[LedgerEntry] = []
-
-    def record(self, txn: Transaction) -> None:
-        self.entries.append(LedgerEntry(txn.sender_id, txn.id, txn.amount, False))
-        self.entries.append(LedgerEntry(txn.receiver_id, txn.id, txn.amount, True))
-
-    def balance(self, user_id: str) -> float:
-        return sum(e.amount if e.is_credit else -e.amount
-                   for e in self.entries if e.user_id == user_id)
-
-class TransactionService:
-    def __init__(self, repo: TransactionRepository, users: UserService,
-                 inst_factory: InstrumentFactory, proc_factory: PaymentProcessorFactory,
-                 ledger: LedgerService):
+    def get(self, user_id):
+        return self.repo.get(user_id)
+        
+class PaymentSourceService:
+    def __init__(self, repo: PaymentSourceRepository):
         self.repo = repo
-        self.users = users
-        self.inst_factory = inst_factory
-        self.proc_factory = proc_factory
-        self.ledger = ledger
 
-    def pay(self, sender_id: str, receiver_lookup: str, amount: float,
-            debit_id: str, debit_type: InstrumentType, key: str) -> Transaction:
+    def add_card(self, user_id, card_no, cvv, expiry, make_default=False):
+        card = CardPaymentSource(user_id, PaymentSourceType.CARD, make_default,
+                                 card_no, cvv, expiry)
+        self.repo.save(card)
+        return card
 
-        existing = self.repo.find_by_idempotency(key)
-        if existing:
-            return existing
+    def add_bank(self, user_id, acc_no, ifsc, make_default=False):
+        bank = BankPaymentSource(user_id, PaymentSourceType.BANK, make_default,
+                                 acc_no, ifsc)
+        self.repo.save(bank)
+        return bank
 
-        sender = self.users.repo.get(sender_id)
-        receiver = self.users.repo.find(receiver_lookup)
+    def get_default(self, user_id):
+        return self.repo.find_default(user_id)
 
-        debit = self.inst_factory.get(debit_id, debit_type)
-        credit = self.inst_factory.default_for_user(receiver.id)
-
-        txn = Transaction(amount, sender.id, receiver.id, debit.id, credit.id, key)
-        self.repo.save(txn)
-
-        self.proc_factory.get(debit.type).process(txn)
-        self.ledger.record(txn)
-        txn.status = TxnStatus.SUCCESS
-        return txn
-
-class RefundService:
-    def __init__(self, repo: TransactionRepository, ledger: LedgerService):
-        self.repo = repo
-        self.ledger = ledger
-
-    def refund(self, txn_id: str) -> Transaction:
-        txn = self.repo.get(txn_id)
-        rev = Transaction(txn.amount, txn.receiver_id, txn.sender_id,
-                          txn.credit_instrument_id, txn.debit_instrument_id,
-                          f"refund-{txn.id}")
-        self.repo.save(rev)
-        self.ledger.record(rev)
-        txn.status = TxnStatus.REFUNDED
-        rev.status = TxnStatus.SUCCESS
-        return rev
-
-# ======================================================
-# Controller
-# ======================================================
+# ===================== CONTROLLER =====================
 
 class PaymentController:
-    def __init__(self, txn_service: TransactionService,
-                 refund_service: RefundService, ledger: LedgerService):
-        self.txn_service = txn_service
-        self.refund_service = refund_service
-        self.ledger = ledger
+    def __init__(
+        self,
+        user_service: UserService,
+        ps_service: PaymentSourceService,
+        txn_service: TransactionService,
+        refund_service: RefundService,
+        payout_service: PayoutService
+    ):
+        self.users = user_service
+        self.ps = ps_service
+        self.txns = txn_service
+        self.refunds = refund_service
+        self.payouts = payout_service
 
-    def pay(self, *args) -> Transaction:
-        return self.txn_service.pay(*args)
+    def create_user(self, name, email, phone):
+        return self.users.create_user(name, email, phone)
 
-    def refund(self, txn_id: str) -> Transaction:
-        return self.refund_service.refund(txn_id)
+    def add_card(self, user_id, card, cvv, exp, default=False):
+        return self.ps.add_card(user_id, card, cvv, exp, default)
 
-    def balance(self, user_id: str) -> float:
-        return self.ledger.balance(user_id)
-  
-  
-if __name__ == "__main__":
-    # --- Bootstrap ---
-    user_repo = UserRepository()
-    bank_repo = BankInstrumentRepository()
-    card_repo = CardInstrumentRepository()
-    txn_repo = TransactionRepository()
+    def add_bank(self, user_id, acc, ifsc, default=False):
+        return self.ps.add_bank(user_id, acc, ifsc, default)
 
-    user_service = UserService(user_repo)
-    bank_service = BankService(bank_repo)
-    card_service = CardService(card_repo)
+    def pay(self, sender_id, receiver_lookup, amount, debit_id, debit_type, key):
+        return self.txns.pay(sender_id, receiver_lookup, amount, debit_id, debit_type, key)
 
-    inst_factory = InstrumentFactory(bank_service, card_service)
-    proc_factory = PaymentProcessorFactory()
-    ledger = LedgerService()
+    def refund(self, txn_id):
+        return self.refunds.refund(txn_id)
 
-    txn_service = TransactionService(txn_repo, user_service, inst_factory, proc_factory, ledger)
-    refund_service = RefundService(txn_repo, ledger)
-    controller = PaymentController(txn_service, refund_service, ledger)
-
-    # --- Create Users ---
-    alice = user_service.create("Alice", "alice@mail.com", "111")
-    bob = user_service.create("Bob", "bob@mail.com", "222")
-
-    # --- Add Instruments ---
-    alice_bank = bank_service.add(alice.id, "12345", "IFSC1", default=True)
-    alice_card = card_service.add(alice.id, "9999", "123")
-
-    bob_card = card_service.add(bob.id, "8888", "456", default=True)
-
-    # --- Payment ---
-    txn = controller.pay(alice.id, "bob@mail.com", 500, alice_bank.id, InstrumentType.BANK, "tx-001")
-
-    print("\nTransaction:", txn)
-    print("Alice balance:", controller.balance(alice.id))
-    print("Bob balance:", controller.balance(bob.id))
-
-    # --- Refund ---
-    refund_txn = controller.refund(txn.id)
-
-    print("\nRefund:", refund_txn)
-    print("Alice balance:", controller.balance(alice.id))
-    print("Bob balance:", controller.balance(bob.id))
+    def payout(self, user_id, amount, credit_ps_id):
+        return self.payouts.payout(user_id, amount, credit_ps_id)
